@@ -238,16 +238,19 @@ void HondaKLine::parseTableResponse(const uint8_t *buffer, size_t length) {
         // d[12]: Điện áp bình ắc quy (V = raw / 10.0, vi du 0x75 = 117 -> 11.7V)
         _telemetry.batteryVolt = d[12] / 10.0f;
 
-        // In chi tiết các byte đuôi của Table 0x11 định kỳ mỗi giây để xác định chính xác byte VSS (Tốc độ)
+        // d[14..15]: Thời gian mở kim phun (Injector Pulse Width in microseconds: d14*256 + d15 = 1100 - 1600 us)
+        _telemetry.injectorUs = ((uint16_t)d[14] << 8) | d[15];
+
+        // d[13]: Tốc độ xe VSS (km/h)
+        _telemetry.speed = d[13];
+
+        // In chi tiết các byte đuôi của Table 0x11 định kỳ mỗi giây để theo dõi
         static uint32_t s_lastDumpLog = 0;
         if (millis() - s_lastDumpLog >= 1000) {
             s_lastDumpLog = millis();
-            LOG_I(TAG, "[T11 DUMP] d12(Bat)=%02X(%.1fV) | d13=%02X d14=%02X d15=%02X | d16=%02X d17=%02X d18=%02X d19=%02X",
-                  d[12], _telemetry.batteryVolt, d[13], d[14], d[15], d[16], d[17], d[18], d[19]);
+            LOG_I(TAG, "[T11 DUMP] d12(Bat)=%.1fV | d13(VSS?)=%02X | d14-15(Inj)=%u us | d16=%02X d17=%02X d18=%02X d19=%02X",
+                  _telemetry.batteryVolt, d[13], _telemetry.injectorUs, d[16], d[17], d[18], d[19]);
         }
-
-        // Tạm thời gán VSS = d[14] (hoặc d[13]), nếu cả hai đều bằng 0 khi đứng yên
-        _telemetry.speed = d[14];
     }
     // 2. Định dạng chuẩn Honda Air Blade 125 2023 (Table 0x17 - 24 bytes, length = 0x18)
     else if (buffer[2] == 0x71 && buffer[3] == 0x17 && length >= 20) {
