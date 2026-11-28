@@ -238,9 +238,9 @@ void HondaKLine::parseTableResponse(const uint8_t *buffer, size_t length) {
         // d[12]: Điện áp bình ắc quy (V = raw / 10.0, vi du 0x75 = 117 -> 11.7V)
         _telemetry.batteryVolt = d[12] / 10.0f;
 
-        // d[19]: Tốc độ xe (km/h)
-        if (length >= 24) {
-            _telemetry.speed = d[19];
+        // d[15]: Tốc độ xe VSS (km/h) - khi xe đứng yên d[15] = 0x00 (0 km/h)
+        if (length >= 20) {
+            _telemetry.speed = d[15];
         }
     }
     // 2. Định dạng chuẩn Honda Air Blade 125 2023 (Table 0x17 - 24 bytes, length = 0x18)
