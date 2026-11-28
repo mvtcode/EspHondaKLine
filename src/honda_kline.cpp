@@ -1,7 +1,7 @@
 #include "honda_kline.h"
 
 #ifndef LOG_D
-  #define LOG_D(tag, fmt, ...)
+  #define LOG_D(tag, fmt, ...) Serial.printf("[%s][DEBUG] " fmt "\n", tag, ##__VA_ARGS__)
 #endif
 #ifndef LOG_I
   #define LOG_I(tag, fmt, ...) Serial.printf("[%s] " fmt "\n", tag, ##__VA_ARGS__)
@@ -73,14 +73,13 @@ void HondaKLine::setState(KLineState newState) {
 void HondaKLine::startWakeup() {
     if (_serial) {
         _serial->end();
-        delete _serial;
-        _serial = nullptr;
     }
 
     pinMode(_txPin, OUTPUT);
     digitalWrite(_txPin, LOW);
     setState(KLineState::WAKING_LOW);
     _stateTimer = millis();
+    LOG_I(TAG, "-> [WAKE-UP] Keo chan TX (GPIO %d) LOW trong 70ms...", _txPin);
 }
 
 uint8_t HondaKLine::calculateChecksum(const uint8_t *buffer, size_t length) {
@@ -156,6 +155,18 @@ bool HondaKLine::readPacket(uint8_t *outBuffer, size_t &outLength, size_t expect
     }
 
     outLength = bytesRead;
+
+    if (bytesRead > 0) {
+        char hexStr[64] = {0};
+        size_t off = 0;
+        for (size_t i = 0; i < bytesRead && off < sizeof(hexStr) - 4; i++) {
+            off += snprintf(hexStr + off, sizeof(hexStr) - off, "%02X ", outBuffer[i]);
+        }
+        LOG_I(TAG, "<- RX (%u bytes): [ %s]", (unsigned int)bytesRead, hexStr);
+    } else {
+        LOG_W(TAG, "<- RX (0 bytes): Timeout %ums (ECU khong phan hoi)", timeoutMs);
+    }
+
     return (bytesRead > 0 && verifyChecksum(outBuffer, bytesRead));
 }
 
@@ -192,17 +203,21 @@ void HondaKLine::update() {
             if (now - _stateTimer >= 70) {
                 digitalWrite(_txPin, HIGH);
                 setState(KLineState::WAKING_HIGH);
+                LOG_I(TAG, "-> [WAKE-UP] Dua TX HIGH trong 120ms...");
             }
             break;
 
         case KLineState::WAKING_HIGH:
             if (now - _stateTimer >= 120) {
-                _serial = new HardwareSerial(1);
+                if (!_serial) {
+                    _serial = new HardwareSerial(1);
+                }
                 _serial->begin(10400, SERIAL_8N1, _rxPin, _txPin);
                 _serial->setTimeout(50);
                 while (_serial->available()) _serial->read();
 
                 setState(KLineState::HANDSHAKE_WAKEUP);
+                LOG_I(TAG, "-> [TX] Gui goi Wakeup Request: [ FE 04 72 8C ]");
                 sendPacket(CMD_WAKEUP_REQ, sizeof(CMD_WAKEUP_REQ));
             }
             break;
@@ -212,14 +227,14 @@ void HondaKLine::update() {
             size_t rxLen = 0;
             if (readPacket(rxBuf, rxLen, 4, _responseTimeoutMs)) {
                 if (rxBuf[0] == 0x0E && rxBuf[2] == 0x72) {
+                    LOG_I(TAG, "✅ [HANDSHAKE] Wake-up thanh cong! Gui tiep Initial Code: [ 72 05 00 F0 99 ]");
                     setState(KLineState::HANDSHAKE_INIT);
                     sendPacket(CMD_INIT_REQ, sizeof(CMD_INIT_REQ));
                     return;
                 }
             }
-            if (now - _stateTimer >= _responseTimeoutMs) {
-                setState(KLineState::ERROR_RETRY);
-            }
+            LOG_W(TAG, "❌ [HANDSHAKE] Wake-up that bai -> Cho 5s de thu lai (ERROR_RETRY)...");
+            setState(KLineState::ERROR_RETRY);
             break;
         }
 
@@ -229,14 +244,14 @@ void HondaKLine::update() {
             if (readPacket(rxBuf, rxLen, 4, _responseTimeoutMs)) {
                 if (rxBuf[0] == 0x02 && rxBuf[2] == 0x00) {
                     _consecutiveErrors = 0;
+                    LOG_I(TAG, "🎉 [CONNECTED] Khoi tao ECU thanh cong! Bat dau doc Live Data Table 0x%02X...", _tableId);
                     setState(KLineState::STREAMING);
                     _lastQueryTime = 0;
                     return;
                 }
             }
-            if (now - _stateTimer >= _responseTimeoutMs) {
-                setState(KLineState::ERROR_RETRY);
-            }
+            LOG_W(TAG, "❌ [HANDSHAKE] Initial Code that bai -> Cho 5s de thu lai (ERROR_RETRY)...");
+            setState(KLineState::ERROR_RETRY);
             break;
         }
 
@@ -256,6 +271,7 @@ void HondaKLine::update() {
                     } else {
                         _consecutiveErrors++;
                         if (_consecutiveErrors >= 3) {
+                            LOG_W(TAG, "Mat tin hieu ECU 3 lan lien tiep -> Chuyen sang ERROR_RETRY");
                             setState(KLineState::ERROR_RETRY);
                         }
                     }
