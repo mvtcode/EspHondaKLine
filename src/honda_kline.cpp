@@ -15,7 +15,8 @@
 
 static const char *TAG = "HondaKLine";
 
-static const uint8_t CMD_WAKEUP_REQ[] = {0xFE, 0x04, 0x72, 0x8C};
+// Lệnh đánh thức & khởi tạo ECU theo chuẩn Honda Keihin / Shindengen PGM-FI (Air Blade, Winner X, v.v.)
+static const uint8_t CMD_WAKEUP_REQ[] = {0xFE, 0x04, 0xFF, 0xFF};
 static const uint8_t CMD_INIT_REQ[]   = {0x72, 0x05, 0x00, 0xF0, 0x99};
 
 HondaKLine::HondaKLine(int rxPin, int txPin, uint8_t tableId)
@@ -28,9 +29,9 @@ HondaKLine::HondaKLine(int rxPin, int txPin, uint8_t tableId)
       _onStateCb(nullptr),
       _stateTimer(0),
       _lastQueryTime(0),
-      _queryIntervalMs(50),
-      _retryIntervalMs(5000),
-      _responseTimeoutMs(500),
+      _queryIntervalMs(80),
+      _retryIntervalMs(2000),
+      _responseTimeoutMs(150),
       _consecutiveErrors(0) {
     memset(&_telemetry, 0, sizeof(_telemetry));
 }
@@ -73,13 +74,16 @@ void HondaKLine::setState(KLineState newState) {
 void HondaKLine::startWakeup() {
     if (_serial) {
         _serial->end();
+        delete _serial;
+        _serial = nullptr;
     }
 
+    // 1. Giữ K-Line ở mức cao (nghỉ) ít nhất 300 ms
     pinMode(_txPin, OUTPUT);
-    digitalWrite(_txPin, LOW);
-    setState(KLineState::WAKING_LOW);
+    digitalWrite(_txPin, HIGH);
+    setState(KLineState::WAKING_IDLE);
     _stateTimer = millis();
-    LOG_I(TAG, "-> [WAKE-UP] Keo chan TX (GPIO %d) LOW trong 70ms...", _txPin);
+    LOG_I(TAG, "-> [WAKE-UP] Giu K-Line IDLE (HIGH) trong 300ms...");
 }
 
 uint8_t HondaKLine::calculateChecksum(const uint8_t *buffer, size_t length) {
@@ -99,117 +103,148 @@ bool HondaKLine::verifyChecksum(const uint8_t *buffer, size_t length) {
     return ((sum & 0xFF) == 0);
 }
 
-void HondaKLine::discardEcho(size_t count, uint32_t timeoutMs) {
-    if (!_serial) return;
-    uint32_t start = millis();
-    size_t discarded = 0;
-    while (discarded < count && (millis() - start < timeoutMs)) {
-        if (_serial->available()) {
-            _serial->read();
-            discarded++;
-        } else {
-            vTaskDelay(pdMS_TO_TICKS(1));
-        }
-    }
-}
-
-bool HondaKLine::sendPacket(const uint8_t *payload, size_t length) {
+bool HondaKLine::sendFrame(const uint8_t *payload, size_t length) {
     if (!_serial || !payload || length == 0) return false;
 
     while (_serial->available()) {
         _serial->read();
     }
 
-    size_t written = _serial->write(payload, length);
+    _serial->write(payload, length);
     _serial->flush();
 
-    discardEcho(written, 30 + (written * 2));
-    return written == length;
-}
-
-bool HondaKLine::readPacket(uint8_t *outBuffer, size_t &outLength, size_t expectedMinLen, uint32_t timeoutMs) {
-    if (!_serial || !outBuffer) return false;
-
+    // Vì K-Line là đường dây đơn (Half-Duplex), mọi byte gửi đi đều bị echo lại trên RX
+    uint8_t echo[64];
+    size_t got = 0;
     uint32_t start = millis();
-    size_t bytesRead = 0;
-    size_t expectedTotal = 0;
-
-    while (millis() - start < timeoutMs) {
+    while (got < length && got < sizeof(echo) && (millis() - start < 50)) {
         if (_serial->available()) {
-            uint8_t b = (uint8_t)_serial->read();
-            outBuffer[bytesRead++] = b;
-
-            if (bytesRead == 2) {
-                expectedTotal = b;
-            }
-
-            if (expectedTotal > 0 && bytesRead >= expectedTotal) {
-                break;
-            }
-            if (expectedTotal == 0 && expectedMinLen > 0 && bytesRead >= expectedMinLen) {
-                break;
-            }
+            echo[got++] = (uint8_t)_serial->read();
         } else {
             vTaskDelay(pdMS_TO_TICKS(1));
         }
     }
 
-    outLength = bytesRead;
-
-    if (bytesRead > 0) {
-        char hexStr[128] = {0};
-        size_t off = 0;
-        for (size_t i = 0; i < bytesRead && off < sizeof(hexStr) - 4; i++) {
-            off += snprintf(hexStr + off, sizeof(hexStr) - off, "%02X ", outBuffer[i]);
-        }
-        LOG_I(TAG, "<- RX (%u bytes): [ %s]", (unsigned int)bytesRead, hexStr);
-    } else {
-        LOG_W(TAG, "<- RX (0 bytes): Timeout %ums (ECU khong phan hoi)", timeoutMs);
+    if (got == length && memcmp(echo, payload, length) == 0) {
+        return true;
     }
 
-    return (bytesRead > 0 && verifyChecksum(outBuffer, bytesRead));
+    LOG_W(TAG, "❌ Echo mismatch: Gui %u byte, nhan echo %u byte (Kiem tra nguon 12V / tro keo 510R / L9637D)",
+          (unsigned int)length, (unsigned int)got);
+    return false;
+}
+
+int HondaKLine::readFrame(uint8_t *outBuffer, size_t maxLen, uint32_t timeoutMs) {
+    if (!_serial || !outBuffer || maxLen < 3) return 0;
+
+    uint32_t start = millis();
+    size_t n = 0;
+
+    while (millis() - start < timeoutMs) {
+        if (!_serial->available()) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+            continue;
+        }
+
+        outBuffer[n++] = (uint8_t)_serial->read();
+
+        // Byte thứ 1 chứa tổng chiều dài khung tin (packet length)
+        if (n >= 2 && (outBuffer[1] < 3 || outBuffer[1] > maxLen)) {
+            return -1; // Chiều dài không hợp lệ
+        }
+
+        // Đã nhận đủ số byte quy định bởi header
+        if (n >= 2 && n == outBuffer[1]) {
+            uint8_t sum = 0;
+            for (size_t i = 0; i < n; i++) sum += outBuffer[i];
+            if (sum == 0) {
+                return (int)n; // Checksum hợp lệ!
+            } else {
+                return -2; // Checksum sai
+            }
+        }
+
+        start = millis(); // Reset timeout sau mỗi byte nhận được
+    }
+
+    return (n == 0) ? 0 : -3; // 0: Timeout, -3: Khung tin chưa hoàn chỉnh
+}
+
+void HondaKLine::scanTables() {
+    const uint8_t tables[] = {0x10, 0x11, 0x12, 0x13, 0x17, 0x20, 0x21, 0xD0, 0xD1};
+    uint8_t buf[64];
+    uint8_t bestTable = _tableId;
+    size_t maxDataLen = 0;
+
+    LOG_I(TAG, "--- BAT DAU QUET BANG DU LIEU ECU (TABLE SCAN) ---");
+    for (uint8_t t : tables) {
+        uint8_t req[5] = {0x72, 0x05, 0x71, t, 0};
+        req[4] = calculateChecksum(req, 4);
+
+        if (sendFrame(req, sizeof(req))) {
+            int n = readFrame(buf, sizeof(buf), 150);
+            if (n > 0) {
+                char hexStr[128] = {0};
+                size_t off = 0;
+                for (int i = 0; i < n && off < sizeof(hexStr) - 4; i++) {
+                    off += snprintf(hexStr + off, sizeof(hexStr) - off, "%02X ", buf[i]);
+                }
+                LOG_I(TAG, "Table 0x%02X (%d bytes) -> [ %s]", t, n, hexStr);
+
+                // Nếu bảng có độ dài dữ liệu lớn (>= 16 bytes), đây là bảng chứa Live Sensor Data
+                if (n >= 16 && (size_t)n > maxDataLen) {
+                    maxDataLen = n;
+                    bestTable = t;
+                }
+            } else {
+                LOG_I(TAG, "Table 0x%02X -> Khong phan hoi (code=%d)", t, n);
+            }
+        }
+        vTaskDelay(pdMS_TO_TICKS(40));
+    }
+
+    _tableId = bestTable;
+    LOG_I(TAG, "--- KET THUC QUET BANG: Chon Table 0x%02X lam bang doc Live Telemetry ---", _tableId);
 }
 
 void HondaKLine::parseTableResponse(const uint8_t *buffer, size_t length) {
     _telemetry.ecuConnected = 1;
     _telemetry.timestampMs = millis();
 
-    if (length >= 14) {
-        // Table 0x10 Sensor Data Mapping:
-        // Byte 4-5: RPM (16-bit)
+    // 1. Định dạng chuẩn Honda Keihin PGM-FI (Table 0x17 - 24 bytes, d[0..18])
+    if (length >= 20 && buffer[2] == 0x71 && buffer[3] == 0x17) {
+        const uint8_t *d = buffer + 4; // Bắt đầu payload dữ liệu cảm biến
+        
+        // d[0..1]: Vòng tua máy RPM (Big-Endian)
+        _telemetry.rpm = ((uint16_t)d[0] << 8) | d[1];
+
+        // d[3]: Độ mở bướm ga TPS
+        _telemetry.tps = d[3];
+
+        // d[7]: Nhiệt độ khí nạp IAT (°C = raw - 40)
+        _telemetry.iat = (int8_t)d[7] - 40;
+
+        // d[9]: Nhiệt độ động cơ / nước làm mát ECT (°C = raw - 40)
+        _telemetry.ect = (int8_t)d[9] - 40;
+
+        // d[10]: Điện áp bình ắc quy (V = raw / 10.0)
+        _telemetry.batteryVolt = d[10] / 10.0f;
+
+        // d[15]: Tốc độ xe (km/h)
+        if (length >= 20) {
+            _telemetry.speed = d[15];
+        }
+    }
+    // 2. Định dạng tương thích bảng cũ (nếu ECU trả về định dạng Table 0x10)
+    else if (length >= 14) {
         _telemetry.rpm = ((uint16_t)buffer[4] << 8) | buffer[5];
-
-        // Byte 6: TPS Voltage, Byte 7: TPS % (raw ADC 0-255 hoac 0-100)
         _telemetry.tps = (buffer[7] > 100) ? ((uint16_t)buffer[7] * 100 / 255) : buffer[7];
-
-        // Byte 8: ECT Voltage, Byte 9: ECT (°C)
         _telemetry.ect = (int8_t)buffer[9] - 40;
-
-        // Byte 10: IAT Voltage, Byte 11: IAT (°C)
         _telemetry.iat = (int8_t)buffer[11] - 40;
-
-        // Byte 12: MAP Voltage, Byte 13: MAP (kPa)
         _telemetry.map = buffer[13];
-
-        // Byte 14: Battery Voltage (0.1V/bit, vi du 125 = 12.5V)
-        if (length >= 15) {
-            _telemetry.batteryVolt = buffer[14] / 10.0f;
-        }
-
-        // Byte 15-16: Injector duration
-        if (length >= 17) {
-            _telemetry.injectorUs = ((uint16_t)buffer[15] << 8) | buffer[16];
-        }
-
-        // Byte 17: Vehicle Speed (km/h)
-        if (length >= 18) {
-            _telemetry.speed = buffer[17];
-        }
-
-        // Byte 18+: DTC error count
-        if (length >= 19) {
-            _telemetry.dtcCount = buffer[18];
-        }
+        if (length >= 15) _telemetry.batteryVolt = buffer[14] / 10.0f;
+        if (length >= 17) _telemetry.injectorUs = ((uint16_t)buffer[15] << 8) | buffer[16];
+        if (length >= 18) _telemetry.speed = buffer[17];
     }
 
     if (_onDataCb) {
@@ -224,16 +259,18 @@ void HondaKLine::update() {
         case KLineState::DISCONNECTED:
             break;
 
-        case KLineState::WAKING_LOW:
-            if (now - _stateTimer >= 70) {
-                digitalWrite(_txPin, HIGH);
-                setState(KLineState::WAKING_HIGH);
-                LOG_I(TAG, "-> [WAKE-UP] Dua TX HIGH trong 120ms...");
+        case KLineState::WAKING_IDLE:
+            if (now - _stateTimer >= 300) {
+                digitalWrite(_txPin, LOW);
+                setState(KLineState::WAKING_LOW);
+                _stateTimer = millis();
+                LOG_I(TAG, "-> [WAKE-UP] Keo K-Line LOW trong 70ms...");
             }
             break;
 
-        case KLineState::WAKING_HIGH:
-            if (now - _stateTimer >= 120) {
+        case KLineState::WAKING_LOW:
+            if (now - _stateTimer >= 70) {
+                digitalWrite(_txPin, HIGH);
                 if (!_serial) {
                     _serial = new HardwareSerial(1);
                 }
@@ -241,59 +278,74 @@ void HondaKLine::update() {
                 _serial->setTimeout(50);
                 while (_serial->available()) _serial->read();
 
-                setState(KLineState::HANDSHAKE_WAKEUP);
-                LOG_I(TAG, "-> [TX] Gui goi Wakeup Request: [ FE 04 72 8C ]");
-                sendPacket(CMD_WAKEUP_REQ, sizeof(CMD_WAKEUP_REQ));
+                setState(KLineState::WAKING_HIGH);
+                _stateTimer = millis();
+                LOG_I(TAG, "-> [WAKE-UP] Tha K-Line HIGH trong 130ms...");
             }
             break;
 
-        case KLineState::HANDSHAKE_WAKEUP: {
-            uint8_t rxBuf[16];
-            size_t rxLen = 0;
-            if (readPacket(rxBuf, rxLen, 4, _responseTimeoutMs)) {
-                if (rxBuf[0] == 0x0E && rxBuf[2] == 0x72) {
-                    LOG_I(TAG, "✅ [HANDSHAKE] Wake-up thanh cong! Gui tiep Initial Code: [ 72 05 00 F0 99 ]");
-                    setState(KLineState::HANDSHAKE_INIT);
-                    sendPacket(CMD_INIT_REQ, sizeof(CMD_INIT_REQ));
+        case KLineState::WAKING_HIGH:
+            if (now - _stateTimer >= 130) {
+                LOG_I(TAG, "-> [TX] Gui goi Wakeup: [ FE 04 FF FF ]...");
+                if (!sendFrame(CMD_WAKEUP_REQ, sizeof(CMD_WAKEUP_REQ))) {
+                    LOG_W(TAG, "❌ [WAKEUP] Echo that bai! Kiem tra day noi / nguon 12V -> Thu lai sau 2s...");
+                    setState(KLineState::ERROR_RETRY);
                     return;
                 }
+                setState(KLineState::HANDSHAKE_WAKEUP);
+                _stateTimer = millis();
             }
-            LOG_W(TAG, "❌ [HANDSHAKE] Wake-up that bai -> Cho 5s de thu lai (ERROR_RETRY)...");
-            setState(KLineState::ERROR_RETRY);
             break;
-        }
+
+        case KLineState::HANDSHAKE_WAKEUP:
+            // Theo chu kỳ ab125-kline, sau khi gửi FE 04 FF FF chờ 200ms trước khi gửi INIT code
+            if (now - _stateTimer >= 200) {
+                LOG_I(TAG, "-> [TX] Gui tiep Initial Code: [ 72 05 00 F0 99 ]");
+                if (sendFrame(CMD_INIT_REQ, sizeof(CMD_INIT_REQ))) {
+                    setState(KLineState::HANDSHAKE_INIT);
+                    _stateTimer = millis();
+                } else {
+                    setState(KLineState::ERROR_RETRY);
+                }
+            }
+            break;
 
         case KLineState::HANDSHAKE_INIT: {
-            uint8_t rxBuf[16];
-            size_t rxLen = 0;
-            if (readPacket(rxBuf, rxLen, 4, _responseTimeoutMs)) {
-                if (rxBuf[0] == 0x02 && rxBuf[2] == 0x00) {
-                    _consecutiveErrors = 0;
-                    LOG_I(TAG, "🎉 [CONNECTED] Khoi tao ECU thanh cong! Bat dau doc Live Data Table 0x%02X...", _tableId);
-                    setState(KLineState::STREAMING);
-                    _lastQueryTime = 0;
-                    return;
-                }
+            uint8_t rxBuf[32];
+            int n = readFrame(rxBuf, sizeof(rxBuf), _responseTimeoutMs);
+            if (n > 0 && rxBuf[0] == 0x02 && rxBuf[2] == 0x00) {
+                _consecutiveErrors = 0;
+                LOG_I(TAG, "🎉 [CONNECTED] Khoi tao ECU thanh cong (INIT OK: 02 04 00 FA)!");
+                setState(KLineState::SCANNING_TABLES);
+                return;
             }
-            LOG_W(TAG, "❌ [HANDSHAKE] Initial Code that bai -> Cho 5s de thu lai (ERROR_RETRY)...");
-            setState(KLineState::ERROR_RETRY);
+            if (now - _stateTimer >= 500) {
+                LOG_W(TAG, "❌ [HANDSHAKE] ECU khong tra loi Init code -> Cho 2s thu lai (ERROR_RETRY)...");
+                setState(KLineState::ERROR_RETRY);
+            }
             break;
         }
+
+        case KLineState::SCANNING_TABLES:
+            scanTables();
+            setState(KLineState::STREAMING);
+            _lastQueryTime = 0;
+            break;
 
         case KLineState::STREAMING: {
             if (now - _lastQueryTime >= _queryIntervalMs) {
                 _lastQueryTime = now;
 
-                // Gửi lệnh đọc bảng cảm biến động cơ (Table 0x10: 72 05 71 10 08)
+                // Gửi lệnh đọc bảng dữ liệu cảm biến (Table 0x17 hoặc bảng đã phát hiện)
                 uint8_t queryCmd[5] = {0x72, 0x05, 0x71, _tableId, 0x00};
                 queryCmd[4] = calculateChecksum(queryCmd, 4);
 
-                if (sendPacket(queryCmd, sizeof(queryCmd))) {
+                if (sendFrame(queryCmd, sizeof(queryCmd))) {
                     uint8_t respBuf[64];
-                    size_t respLen = 0;
-                    if (readPacket(respBuf, respLen, 14, _responseTimeoutMs)) {
+                    int n = readFrame(respBuf, sizeof(respBuf), _responseTimeoutMs);
+                    if (n > 0) {
                         _consecutiveErrors = 0;
-                        parseTableResponse(respBuf, respLen);
+                        parseTableResponse(respBuf, (size_t)n);
                     } else {
                         _consecutiveErrors++;
                         if (_consecutiveErrors >= 5) {

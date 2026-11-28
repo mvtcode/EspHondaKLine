@@ -6,12 +6,14 @@
 
 enum class KLineState {
     DISCONNECTED,
-    WAKING_LOW,
-    WAKING_HIGH,
-    HANDSHAKE_WAKEUP,
-    HANDSHAKE_INIT,
-    STREAMING,
-    ERROR_RETRY
+    WAKING_IDLE,       // Giữ K-Line HIGH trong 300ms
+    WAKING_LOW,        // Kéo K-Line LOW trong 70ms
+    WAKING_HIGH,       // Thả K-Line HIGH trong 130ms & khởi tạo UART 10400
+    HANDSHAKE_WAKEUP,  // Gửi gói FE 04 FF FF, kiểm tra Echo, chờ 200ms
+    HANDSHAKE_INIT,    // Gửi gói 72 05 00 F0 99, chờ ECU phản hồi 02 04 00 FA
+    SCANNING_TABLES,   // Quét các bảng 0x10..0xD1 để xác định bảng cảm biến (Table 0x17)
+    STREAMING,         // Đang đọc luồng dữ liệu cảm biến định kỳ
+    ERROR_RETRY        // Lỗi kết nối -> Chờ 2s rồi thử lại
 };
 
 typedef std::function<void(const TelemetryData &data)> KLineDataCallback;
@@ -19,7 +21,7 @@ typedef std::function<void(KLineState newState, KLineState oldState)> KLineState
 
 class HondaKLine {
 public:
-    HondaKLine(int rxPin = 4, int txPin = 5, uint8_t tableId = 0x10);
+    HondaKLine(int rxPin = 4, int txPin = 5, uint8_t tableId = 0x17);
     ~HondaKLine();
 
     bool begin();
@@ -28,11 +30,13 @@ public:
 
     bool isConnected() const { return _state == KLineState::STREAMING; }
     KLineState getState() const { return _state; }
+    uint8_t getActiveTableId() const { return _tableId; }
     const TelemetryData& getLatestData() const { return _telemetry; }
 
     void onData(KLineDataCallback cb) { _onDataCb = cb; }
     void onStateChange(KLineStateCallback cb) { _onStateCb = cb; }
 
+    void setTableId(uint8_t tableId) { _tableId = tableId; }
     void setQueryInterval(uint32_t intervalMs) { _queryIntervalMs = intervalMs; }
     void setRetryInterval(uint32_t intervalMs) { _retryIntervalMs = intervalMs; }
     void setResponseTimeout(uint32_t timeoutMs) { _responseTimeoutMs = timeoutMs; }
@@ -43,9 +47,9 @@ public:
 private:
     void setState(KLineState newState);
     void startWakeup();
-    bool sendPacket(const uint8_t *payload, size_t length);
-    bool readPacket(uint8_t *outBuffer, size_t &outLength, size_t expectedMinLen, uint32_t timeoutMs);
-    void discardEcho(size_t count, uint32_t timeoutMs);
+    bool sendFrame(const uint8_t *payload, size_t length);
+    int readFrame(uint8_t *outBuffer, size_t maxLen, uint32_t timeoutMs);
+    void scanTables();
     void parseTableResponse(const uint8_t *buffer, size_t length);
 
     int _rxPin;
