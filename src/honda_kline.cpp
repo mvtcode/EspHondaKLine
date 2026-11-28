@@ -173,6 +173,8 @@ int HondaKLine::readFrame(uint8_t *outBuffer, size_t maxLen, uint32_t timeoutMs)
 void HondaKLine::scanTables() {
     const uint8_t tables[] = {0x00, 0x10, 0x11, 0x12, 0x13, 0x17, 0x20, 0x21, 0xD0, 0xD1};
     uint8_t buf[64];
+    uint8_t bestTable = 0x11; // Ưu tiên mặc định Table 0x11 trên Honda Winner X / CBR150
+    size_t maxDataLen = 0;
 
     LOG_I(TAG, "--- BAT DAU QUET BANG DU LIEU ECU (TABLE SCAN) ---");
     for (uint8_t t : tables) {
@@ -188,6 +190,12 @@ void HondaKLine::scanTables() {
                     off += snprintf(hexStr + off, sizeof(hexStr) - off, "%02X ", buf[i]);
                 }
                 LOG_I(TAG, "Table 0x%02X (%d bytes) -> [ %s]", t, n, hexStr);
+
+                // Chỉ chọn các bảng cảm biến động cơ hợp lệ (Table 0x11 hoặc 0x17 có độ dài >= 20 bytes)
+                if ((t == 0x11 || t == 0x17) && n >= 20) {
+                    bestTable = t;
+                    maxDataLen = n;
+                }
             } else {
                 LOG_I(TAG, "Table 0x%02X -> Khong phan hoi (code=%d)", t, n);
             }
@@ -195,58 +203,58 @@ void HondaKLine::scanTables() {
         vTaskDelay(pdMS_TO_TICKS(40));
     }
 
-    // Bảng dữ liệu cảm biến chuẩn duy nhất trên Honda PGM-FI là Table 0x17
-    _tableId = 0x17;
-    LOG_I(TAG, "--- KET THUC QUET BANG: Khoa doc truc tiep Table 0x17 (Live Sensor Data) ---");
+    _tableId = bestTable;
+    LOG_I(TAG, "--- KET THUC QUET BANG: Khoa doc truc tiep Table 0x%02X (Live Sensor Data: %u bytes) ---",
+          _tableId, (unsigned int)maxDataLen);
 }
 
 void HondaKLine::parseTableResponse(const uint8_t *buffer, size_t length) {
     _telemetry.ecuConnected = 1;
     _telemetry.timestampMs = millis();
 
-    // In log raw hex định kỳ để dễ chẩn đoán
-    static uint32_t s_lastRawLog = 0;
-    if (millis() - s_lastRawLog >= 2000) {
-        s_lastRawLog = millis();
-        char hexStr[128] = {0};
-        size_t off = 0;
-        for (size_t i = 0; i < length && off < sizeof(hexStr) - 4; i++) {
-            off += snprintf(hexStr + off, sizeof(hexStr) - off, "%02X ", buffer[i]);
-        }
-        LOG_I(TAG, "<- RAW [ %s]", hexStr);
-    }
-
     if (length < 14) {
-        LOG_W(TAG, "Table 0x%02X chi tra ve Header %u bytes: [ %02X %02X %02X %02X %02X ]",
-              _tableId, (unsigned int)length, buffer[0], buffer[1], buffer[2], buffer[3], buffer[4]);
         return;
     }
 
-    // 1. Định dạng chuẩn Honda Keihin PGM-FI (Table 0x17 - 24 bytes, d[0..18])
-    if (buffer[2] == 0x71 && buffer[3] == 0x17 && length >= 20) {
+    // 1. Định dạng chuẩn Honda Winner X v4 / CBR150 (Table 0x11 - 25 bytes, length = 0x19)
+    if (buffer[2] == 0x71 && buffer[3] == 0x11 && length >= 20) {
         const uint8_t *d = buffer + 4; // Bắt đầu payload dữ liệu cảm biến
-        
+
         // d[0..1]: Vòng tua máy RPM (Big-Endian)
         _telemetry.rpm = ((uint16_t)d[0] << 8) | d[1];
 
         // d[3]: Độ mở bướm ga TPS
         _telemetry.tps = d[3];
 
-        // d[7]: Nhiệt độ khí nạp IAT (°C = raw - 40)
-        _telemetry.iat = (int8_t)d[7] - 40;
+        // d[5]: Nhiệt độ khí nạp IAT (°C = raw - 40, vi du 0x44 = 68 -> 28°C)
+        _telemetry.iat = (int8_t)d[5] - 40;
 
-        // d[9]: Nhiệt độ động cơ / nước làm mát ECT (°C = raw - 40)
-        _telemetry.ect = (int8_t)d[9] - 40;
+        // d[7]: Nhiệt độ động cơ / nước làm mát ECT (°C = raw - 40, vi du 0x44 = 68 -> 28°C)
+        _telemetry.ect = (int8_t)d[7] - 40;
 
-        // d[10]: Điện áp bình ắc quy (V = raw / 10.0)
-        _telemetry.batteryVolt = d[10] / 10.0f;
+        // d[9]: Áp suất khí quyển / khí nạp MAP (kPa, 0x66 = 102 kPa = 1.02 bar áp suất khí quyển)
+        _telemetry.map = d[9];
 
-        // d[15]: Tốc độ xe (km/h)
-        if (length >= 20) {
-            _telemetry.speed = d[15];
+        // d[12]: Điện áp bình ắc quy (V = raw / 10.0, vi du 0x75 = 117 -> 11.7V)
+        _telemetry.batteryVolt = d[12] / 10.0f;
+
+        // d[19]: Tốc độ xe (km/h)
+        if (length >= 24) {
+            _telemetry.speed = d[19];
         }
     }
-    // 2. Định dạng tương thích bảng cũ (nếu ECU trả về định dạng Table 0x10)
+    // 2. Định dạng chuẩn Honda Air Blade 125 2023 (Table 0x17 - 24 bytes, length = 0x18)
+    else if (buffer[2] == 0x71 && buffer[3] == 0x17 && length >= 20) {
+        const uint8_t *d = buffer + 4;
+
+        _telemetry.rpm = ((uint16_t)d[0] << 8) | d[1];
+        _telemetry.tps = d[3];
+        _telemetry.iat = (int8_t)d[7] - 40;
+        _telemetry.ect = (int8_t)d[9] - 40;
+        _telemetry.batteryVolt = d[10] / 10.0f;
+        _telemetry.speed = d[15];
+    }
+    // 3. Fallback bảng 0x10 nếu có
     else if (length >= 14 && buffer[3] == 0x10) {
         _telemetry.rpm = ((uint16_t)buffer[4] << 8) | buffer[5];
         _telemetry.tps = (buffer[7] > 100) ? ((uint16_t)buffer[7] * 100 / 255) : buffer[7];
@@ -254,7 +262,6 @@ void HondaKLine::parseTableResponse(const uint8_t *buffer, size_t length) {
         _telemetry.iat = (int8_t)buffer[11] - 40;
         _telemetry.map = buffer[13];
         if (length >= 15) _telemetry.batteryVolt = buffer[14] / 10.0f;
-        if (length >= 17) _telemetry.injectorUs = ((uint16_t)buffer[15] << 8) | buffer[16];
         if (length >= 18) _telemetry.speed = buffer[17];
     }
 

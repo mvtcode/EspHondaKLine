@@ -21,7 +21,7 @@ typedef std::function<void(KLineState newState, KLineState oldState)> KLineState
 
 class HondaKLine {
 public:
-    HondaKLine(int rxPin = 4, int txPin = 5, uint8_t tableId = 0x17);
+    HondaKLine(int rxPin = 4, int txPin = 5, uint8_t tableId = 0x11);
     ~HondaKLine();
 
     bool begin();
