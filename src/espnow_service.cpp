@@ -43,6 +43,11 @@ bool EspNowService::begin(const uint8_t *peerMac, uint8_t channel) {
 
     esp_wifi_set_ps(WIFI_PS_NONE);
 
+    // Khóa kênh WiFi để đảm bảo 2 ESP luôn cùng tần số (Channel 1)
+    esp_wifi_set_promiscuous(true);
+    esp_wifi_set_channel(_channel, WIFI_SECOND_CHAN_NONE);
+    esp_wifi_set_promiscuous(false);
+
     if (esp_now_init() != ESP_OK) {
         vQueueDelete(_rxQueue);
         _rxQueue = nullptr;
