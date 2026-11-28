@@ -1,0 +1,26 @@
+{
+  "name": "EspHondaKLine",
+  "version": "1.0.0",
+  "description": "ESP32 Honda PGM-FI K-Line ECU diagnostic and ESP-NOW telemetry communication library.",
+  "keywords": [
+    "esp32",
+    "honda",
+    "k-line",
+    "ecu",
+    "esp-now",
+    "pgm-fi",
+    "telemetry"
+  ],
+  "authors": [
+    {
+      "name": "mvtcode",
+      "maintainer": true
+    }
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/mvtcode/EspHondaKLine.git"
+  },
+  "frameworks": "arduino",
+  "platforms": "espressif32"
+}

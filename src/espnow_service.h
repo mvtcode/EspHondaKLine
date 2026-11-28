@@ -1,0 +1,46 @@
+#pragma once
+
+#include <Arduino.h>
+#include <esp_now.h>
+#include <WiFi.h>
+#include <functional>
+#include "telemetry_data.h"
+
+typedef std::function<void(const TelemetryData &data)> EspNowReceiveCallback;
+
+class EspNowService {
+public:
+    EspNowService();
+    ~EspNowService();
+
+    bool begin(const uint8_t *peerMac = nullptr, uint8_t channel = 1);
+    void end();
+
+    bool send(const TelemetryData &data);
+    bool receive(TelemetryData &outData, TickType_t waitTicks = 0);
+
+    void onReceive(EspNowReceiveCallback cb) { _onReceiveCb = cb; }
+
+    uint32_t getPacketsSent() const { return _packetsSent; }
+    uint32_t getPacketsFailed() const { return _packetsFailed; }
+    uint32_t getPacketsReceived() const { return _packetsReceived; }
+    bool isConnected() const;
+
+private:
+    static void onDataSentStatic(const uint8_t *mac, esp_now_send_status_t status);
+    static void onDataRecvStatic(const uint8_t *mac, const uint8_t *data, int len);
+
+    static EspNowService *s_instance;
+
+    uint8_t _peerAddress[6];
+    uint8_t _channel;
+    bool _isInitialized;
+
+    QueueHandle_t _rxQueue;
+    EspNowReceiveCallback _onReceiveCb;
+
+    uint32_t _packetsSent;
+    uint32_t _packetsFailed;
+    uint32_t _packetsReceived;
+    uint32_t _lastRxTime;
+};
