@@ -173,8 +173,6 @@ int HondaKLine::readFrame(uint8_t *outBuffer, size_t maxLen, uint32_t timeoutMs)
 void HondaKLine::scanTables() {
     const uint8_t tables[] = {0x00, 0x10, 0x11, 0x12, 0x13, 0x17, 0x20, 0x21, 0xD0, 0xD1};
     uint8_t buf[64];
-    uint8_t bestTable = 0x17;
-    size_t maxDataLen = 0;
 
     LOG_I(TAG, "--- BAT DAU QUET BANG DU LIEU ECU (TABLE SCAN) ---");
     for (uint8_t t : tables) {
@@ -190,12 +188,6 @@ void HondaKLine::scanTables() {
                     off += snprintf(hexStr + off, sizeof(hexStr) - off, "%02X ", buf[i]);
                 }
                 LOG_I(TAG, "Table 0x%02X (%d bytes) -> [ %s]", t, n, hexStr);
-
-                // Nếu bảng có độ dài dữ liệu lớn (>= 16 bytes), đây là bảng chứa Live Sensor Data
-                if (n >= 16 && (size_t)n > maxDataLen) {
-                    maxDataLen = n;
-                    bestTable = t;
-                }
             } else {
                 LOG_I(TAG, "Table 0x%02X -> Khong phan hoi (code=%d)", t, n);
             }
@@ -203,14 +195,26 @@ void HondaKLine::scanTables() {
         vTaskDelay(pdMS_TO_TICKS(40));
     }
 
-    _tableId = bestTable;
-    LOG_I(TAG, "--- KET THUC QUET BANG: Chon Table 0x%02X lam bang doc Live Telemetry (maxLen=%u) ---",
-          _tableId, (unsigned int)maxDataLen);
+    // Bảng dữ liệu cảm biến chuẩn duy nhất trên Honda PGM-FI là Table 0x17
+    _tableId = 0x17;
+    LOG_I(TAG, "--- KET THUC QUET BANG: Khoa doc truc tiep Table 0x17 (Live Sensor Data) ---");
 }
 
 void HondaKLine::parseTableResponse(const uint8_t *buffer, size_t length) {
     _telemetry.ecuConnected = 1;
     _telemetry.timestampMs = millis();
+
+    // In log raw hex định kỳ để dễ chẩn đoán
+    static uint32_t s_lastRawLog = 0;
+    if (millis() - s_lastRawLog >= 2000) {
+        s_lastRawLog = millis();
+        char hexStr[128] = {0};
+        size_t off = 0;
+        for (size_t i = 0; i < length && off < sizeof(hexStr) - 4; i++) {
+            off += snprintf(hexStr + off, sizeof(hexStr) - off, "%02X ", buffer[i]);
+        }
+        LOG_I(TAG, "<- RAW [ %s]", hexStr);
+    }
 
     if (length < 14) {
         LOG_W(TAG, "Table 0x%02X chi tra ve Header %u bytes: [ %02X %02X %02X %02X %02X ]",
@@ -219,7 +223,7 @@ void HondaKLine::parseTableResponse(const uint8_t *buffer, size_t length) {
     }
 
     // 1. Định dạng chuẩn Honda Keihin PGM-FI (Table 0x17 - 24 bytes, d[0..18])
-    if (length >= 20 && buffer[2] == 0x71 && buffer[3] == 0x17) {
+    if (buffer[2] == 0x71 && buffer[3] == 0x17 && length >= 20) {
         const uint8_t *d = buffer + 4; // Bắt đầu payload dữ liệu cảm biến
         
         // d[0..1]: Vòng tua máy RPM (Big-Endian)
@@ -243,7 +247,7 @@ void HondaKLine::parseTableResponse(const uint8_t *buffer, size_t length) {
         }
     }
     // 2. Định dạng tương thích bảng cũ (nếu ECU trả về định dạng Table 0x10)
-    else if (length >= 14) {
+    else if (length >= 14 && buffer[3] == 0x10) {
         _telemetry.rpm = ((uint16_t)buffer[4] << 8) | buffer[5];
         _telemetry.tps = (buffer[7] > 100) ? ((uint16_t)buffer[7] * 100 / 255) : buffer[7];
         _telemetry.ect = (int8_t)buffer[9] - 40;
