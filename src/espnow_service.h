@@ -4,6 +4,7 @@
 #include <esp_now.h>
 #include <WiFi.h>
 #include <functional>
+#include <esp_idf_version.h>
 #include "telemetry_data.h"
 
 typedef std::function<void(const TelemetryData &data)> EspNowReceiveCallback;
@@ -27,8 +28,13 @@ public:
     bool isConnected() const;
 
 private:
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+    static void onDataSentStatic(const esp_now_send_info_t *info, esp_now_send_status_t status);
+    static void onDataRecvStatic(const esp_now_recv_info_t *info, const uint8_t *data, int len);
+#else
     static void onDataSentStatic(const uint8_t *mac, esp_now_send_status_t status);
     static void onDataRecvStatic(const uint8_t *mac, const uint8_t *data, int len);
+#endif
 
     static EspNowService *s_instance;
 

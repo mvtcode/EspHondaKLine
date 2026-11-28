@@ -50,7 +50,7 @@ bool EspNowService::begin(const uint8_t *peerMac, uint8_t channel) {
     }
 
     esp_now_register_send_cb(onDataSentStatic);
-    esp_now_register_recv_cb(esp_now_recv_cb_t(onDataRecvStatic));
+    esp_now_register_recv_cb(onDataRecvStatic);
 
     esp_now_peer_info_t peerInfo = {};
     memcpy(peerInfo.peer_addr, _peerAddress, 6);
@@ -103,6 +103,31 @@ bool EspNowService::isConnected() const {
     return (millis() - _lastRxTime < 2000);
 }
 
+#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 0, 0)
+void EspNowService::onDataSentStatic(const esp_now_send_info_t *info, esp_now_send_status_t status) {
+    if (s_instance && status != ESP_NOW_SEND_SUCCESS) {
+        s_instance->_packetsFailed++;
+    }
+}
+
+void EspNowService::onDataRecvStatic(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+    if (!s_instance || !data || len != sizeof(TelemetryData)) return;
+
+    TelemetryData telemetry;
+    memcpy(&telemetry, data, sizeof(TelemetryData));
+
+    s_instance->_packetsReceived++;
+    s_instance->_lastRxTime = millis();
+
+    if (s_instance->_rxQueue) {
+        xQueueSend(s_instance->_rxQueue, &telemetry, 0);
+    }
+
+    if (s_instance->_onReceiveCb) {
+        s_instance->_onReceiveCb(telemetry);
+    }
+}
+#else
 void EspNowService::onDataSentStatic(const uint8_t *mac, esp_now_send_status_t status) {
     if (s_instance && status != ESP_NOW_SEND_SUCCESS) {
         s_instance->_packetsFailed++;
@@ -126,3 +151,4 @@ void EspNowService::onDataRecvStatic(const uint8_t *mac, const uint8_t *data, in
         s_instance->_onReceiveCb(telemetry);
     }
 }
+#endif
