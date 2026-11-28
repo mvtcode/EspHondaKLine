@@ -6,7 +6,9 @@ EspNowService *EspNowService::s_instance = nullptr;
 EspNowService::EspNowService()
     : _channel(1),
       _isInitialized(false),
-      _rxQueue(nullptr),
+      _rxPacketQueue(nullptr),
+      _rxTelemetryQueue(nullptr),
+      _onPacketCb(nullptr),
       _onReceiveCb(nullptr),
       _packetsSent(0),
       _packetsFailed(0),
@@ -33,8 +35,10 @@ bool EspNowService::begin(const uint8_t *peerMac, uint8_t channel) {
         memset(_peerAddress, 0xFF, 6);
     }
 
-    _rxQueue = xQueueCreate(10, sizeof(TelemetryData));
-    if (!_rxQueue) {
+    _rxPacketQueue = xQueueCreate(10, sizeof(KlinePacket));
+    _rxTelemetryQueue = xQueueCreate(10, sizeof(TelemetryData));
+    if (!_rxPacketQueue || !_rxTelemetryQueue) {
+        end();
         return false;
     }
 
@@ -49,8 +53,7 @@ bool EspNowService::begin(const uint8_t *peerMac, uint8_t channel) {
     esp_wifi_set_promiscuous(false);
 
     if (esp_now_init() != ESP_OK) {
-        vQueueDelete(_rxQueue);
-        _rxQueue = nullptr;
+        end();
         return false;
     }
 
@@ -63,9 +66,7 @@ bool EspNowService::begin(const uint8_t *peerMac, uint8_t channel) {
     peerInfo.encrypt = false;
 
     if (esp_now_add_peer(&peerInfo) != ESP_OK) {
-        esp_now_deinit();
-        vQueueDelete(_rxQueue);
-        _rxQueue = nullptr;
+        end();
         return false;
     }
 
@@ -80,9 +81,25 @@ void EspNowService::end() {
         WiFi.mode(WIFI_OFF);
         _isInitialized = false;
     }
-    if (_rxQueue) {
-        vQueueDelete(_rxQueue);
-        _rxQueue = nullptr;
+    if (_rxPacketQueue) {
+        vQueueDelete(_rxPacketQueue);
+        _rxPacketQueue = nullptr;
+    }
+    if (_rxTelemetryQueue) {
+        vQueueDelete(_rxTelemetryQueue);
+        _rxTelemetryQueue = nullptr;
+    }
+}
+
+bool EspNowService::sendPacket(const KlinePacket &packet) {
+    if (!_isInitialized) return false;
+    esp_err_t result = esp_now_send(_peerAddress, (const uint8_t *)&packet, sizeof(KlinePacket));
+    if (result == ESP_OK) {
+        _packetsSent++;
+        return true;
+    } else {
+        _packetsFailed++;
+        return false;
     }
 }
 
@@ -98,9 +115,26 @@ bool EspNowService::send(const TelemetryData &data) {
     }
 }
 
+bool EspNowService::sendRaw(const uint8_t *data, size_t length) {
+    if (!_isInitialized || !data || length == 0 || length > 250) return false;
+    esp_err_t result = esp_now_send(_peerAddress, data, length);
+    if (result == ESP_OK) {
+        _packetsSent++;
+        return true;
+    } else {
+        _packetsFailed++;
+        return false;
+    }
+}
+
+bool EspNowService::receivePacket(KlinePacket &outPacket, TickType_t waitTicks) {
+    if (!_rxPacketQueue) return false;
+    return (xQueueReceive(_rxPacketQueue, &outPacket, waitTicks) == pdTRUE);
+}
+
 bool EspNowService::receive(TelemetryData &outData, TickType_t waitTicks) {
-    if (!_rxQueue) return false;
-    return (xQueueReceive(_rxQueue, &outData, waitTicks) == pdTRUE);
+    if (!_rxTelemetryQueue) return false;
+    return (xQueueReceive(_rxTelemetryQueue, &outData, waitTicks) == pdTRUE);
 }
 
 bool EspNowService::isConnected() const {
@@ -116,20 +150,35 @@ void EspNowService::onDataSentStatic(const esp_now_send_info_t *info, esp_now_se
 }
 
 void EspNowService::onDataRecvStatic(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-    if (!s_instance || !data || len != sizeof(TelemetryData)) return;
-
-    TelemetryData telemetry;
-    memcpy(&telemetry, data, sizeof(TelemetryData));
+    if (!s_instance || !data || len <= 0) return;
 
     s_instance->_packetsReceived++;
     s_instance->_lastRxTime = millis();
 
-    if (s_instance->_rxQueue) {
-        xQueueSend(s_instance->_rxQueue, &telemetry, 0);
-    }
+    // 1. Kiểm tra gói tin KlinePacket (Chuẩn truyền RAW)
+    if (len >= 4 && data[0] == KLINE_PACKET_MAGIC) {
+        KlinePacket packet = {};
+        size_t copyLen = (len > (int)sizeof(KlinePacket)) ? sizeof(KlinePacket) : (size_t)len;
+        memcpy(&packet, data, copyLen);
 
-    if (s_instance->_onReceiveCb) {
-        s_instance->_onReceiveCb(telemetry);
+        if (s_instance->_rxPacketQueue) {
+            xQueueSend(s_instance->_rxPacketQueue, &packet, 0);
+        }
+        if (s_instance->_onPacketCb) {
+            s_instance->_onPacketCb(packet);
+        }
+    }
+    // 2. Kiểm tra gói tin TelemetryData đã giải mã
+    else if (len == (int)sizeof(TelemetryData)) {
+        TelemetryData telemetry;
+        memcpy(&telemetry, data, sizeof(TelemetryData));
+
+        if (s_instance->_rxTelemetryQueue) {
+            xQueueSend(s_instance->_rxTelemetryQueue, &telemetry, 0);
+        }
+        if (s_instance->_onReceiveCb) {
+            s_instance->_onReceiveCb(telemetry);
+        }
     }
 }
 #else
@@ -140,20 +189,33 @@ void EspNowService::onDataSentStatic(const uint8_t *mac, esp_now_send_status_t s
 }
 
 void EspNowService::onDataRecvStatic(const uint8_t *mac, const uint8_t *data, int len) {
-    if (!s_instance || !data || len != sizeof(TelemetryData)) return;
-
-    TelemetryData telemetry;
-    memcpy(&telemetry, data, sizeof(TelemetryData));
+    if (!s_instance || !data || len <= 0) return;
 
     s_instance->_packetsReceived++;
     s_instance->_lastRxTime = millis();
 
-    if (s_instance->_rxQueue) {
-        xQueueSend(s_instance->_rxQueue, &telemetry, 0);
-    }
+    if (len >= 4 && data[0] == KLINE_PACKET_MAGIC) {
+        KlinePacket packet = {};
+        size_t copyLen = (len > (int)sizeof(KlinePacket)) ? sizeof(KlinePacket) : (size_t)len;
+        memcpy(&packet, data, copyLen);
 
-    if (s_instance->_onReceiveCb) {
-        s_instance->_onReceiveCb(telemetry);
+        if (s_instance->_rxPacketQueue) {
+            xQueueSend(s_instance->_rxPacketQueue, &packet, 0);
+        }
+        if (s_instance->_onPacketCb) {
+            s_instance->_onPacketCb(packet);
+        }
+    }
+    else if (len == (int)sizeof(TelemetryData)) {
+        TelemetryData telemetry;
+        memcpy(&telemetry, data, sizeof(TelemetryData));
+
+        if (s_instance->_rxTelemetryQueue) {
+            xQueueSend(s_instance->_rxTelemetryQueue, &telemetry, 0);
+        }
+        if (s_instance->_onReceiveCb) {
+            s_instance->_onReceiveCb(telemetry);
+        }
     }
 }
 #endif

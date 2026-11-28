@@ -7,6 +7,7 @@
 #include <esp_idf_version.h>
 #include "telemetry_data.h"
 
+typedef std::function<void(const KlinePacket &packet)> EspNowPacketCallback;
 typedef std::function<void(const TelemetryData &data)> EspNowReceiveCallback;
 
 class EspNowService {
@@ -17,9 +18,22 @@ public:
     bool begin(const uint8_t *peerMac = nullptr, uint8_t channel = 1);
     void end();
 
+    // Gửi gói tin RAW (KlinePacket) - Chuẩn mới cho cầu nối Reader <-> Dashboard
+    bool sendPacket(const KlinePacket &packet);
+
+    // Gửi gói tin TelemetryData đã giải mã (Tương thích ngược)
     bool send(const TelemetryData &data);
+
+    // Gửi buffer thô bất kỳ
+    bool sendRaw(const uint8_t *data, size_t length);
+
+    bool receivePacket(KlinePacket &outPacket, TickType_t waitTicks = 0);
     bool receive(TelemetryData &outData, TickType_t waitTicks = 0);
 
+    // Đăng ký callback khi nhận được gói tin KlinePacket
+    void onPacket(EspNowPacketCallback cb) { _onPacketCb = cb; }
+
+    // Đăng ký callback khi nhận được TelemetryData
     void onReceive(EspNowReceiveCallback cb) { _onReceiveCb = cb; }
 
     uint32_t getPacketsSent() const { return _packetsSent; }
@@ -42,7 +56,10 @@ private:
     uint8_t _channel;
     bool _isInitialized;
 
-    QueueHandle_t _rxQueue;
+    QueueHandle_t _rxPacketQueue;
+    QueueHandle_t _rxTelemetryQueue;
+
+    EspNowPacketCallback  _onPacketCb;
     EspNowReceiveCallback _onReceiveCb;
 
     uint32_t _packetsSent;
