@@ -174,15 +174,39 @@ void HondaKLine::parseTableResponse(const uint8_t *buffer, size_t length) {
     _telemetry.ecuConnected = 1;
     _telemetry.timestampMs = millis();
 
-    if (length >= 18) {
+    if (length >= 14) {
+        // Table 0x10 Sensor Data Mapping:
+        // Byte 4-5: RPM (16-bit)
         _telemetry.rpm = ((uint16_t)buffer[4] << 8) | buffer[5];
-        _telemetry.tps = buffer[7];
-        _telemetry.ect = (int8_t)buffer[8] - 40;
-        _telemetry.iat = (int8_t)buffer[10] - 40;
-        _telemetry.map = ((uint16_t)buffer[12] << 8) | buffer[13];
-        _telemetry.batteryVolt = buffer[14] / 10.0f;
-        _telemetry.injectorUs = ((uint16_t)buffer[15] << 8) | buffer[16];
-        _telemetry.speed = buffer[17];
+
+        // Byte 6: TPS Voltage, Byte 7: TPS % (raw ADC 0-255 hoac 0-100)
+        _telemetry.tps = (buffer[7] > 100) ? ((uint16_t)buffer[7] * 100 / 255) : buffer[7];
+
+        // Byte 8: ECT Voltage, Byte 9: ECT (°C)
+        _telemetry.ect = (int8_t)buffer[9] - 40;
+
+        // Byte 10: IAT Voltage, Byte 11: IAT (°C)
+        _telemetry.iat = (int8_t)buffer[11] - 40;
+
+        // Byte 12: MAP Voltage, Byte 13: MAP (kPa)
+        _telemetry.map = buffer[13];
+
+        // Byte 14: Battery Voltage (0.1V/bit, vi du 125 = 12.5V)
+        if (length >= 15) {
+            _telemetry.batteryVolt = buffer[14] / 10.0f;
+        }
+
+        // Byte 15-16: Injector duration
+        if (length >= 17) {
+            _telemetry.injectorUs = ((uint16_t)buffer[15] << 8) | buffer[16];
+        }
+
+        // Byte 17: Vehicle Speed (km/h)
+        if (length >= 18) {
+            _telemetry.speed = buffer[17];
+        }
+
+        // Byte 18+: DTC error count
         if (length >= 19) {
             _telemetry.dtcCount = buffer[18];
         }
@@ -245,7 +269,7 @@ void HondaKLine::update() {
             if (readPacket(rxBuf, rxLen, 4, _responseTimeoutMs)) {
                 if (rxBuf[0] == 0x02 && rxBuf[2] == 0x00) {
                     _consecutiveErrors = 0;
-                    LOG_I(TAG, "🎉 [CONNECTED] Khoi tao ECU thanh cong! Chon Table 0x%02X...", _tableId);
+                    LOG_I(TAG, "🎉 [CONNECTED] Khoi tao ECU thanh cong! Bat dau doc Live Data Table 0x%02X...", _tableId);
                     setState(KLineState::STREAMING);
                     _lastQueryTime = 0;
                     return;
@@ -260,45 +284,16 @@ void HondaKLine::update() {
             if (now - _lastQueryTime >= _queryIntervalMs) {
                 _lastQueryTime = now;
 
-                // 1. Gửi lệnh chọn bảng / truy vấn bảng (Table Select hoặc Read Data)
+                // Gửi lệnh đọc bảng cảm biến động cơ (Table 0x10: 72 05 71 10 08)
                 uint8_t queryCmd[5] = {0x72, 0x05, 0x71, _tableId, 0x00};
                 queryCmd[4] = calculateChecksum(queryCmd, 4);
 
                 if (sendPacket(queryCmd, sizeof(queryCmd))) {
                     uint8_t respBuf[64];
                     size_t respLen = 0;
-                    if (readPacket(respBuf, respLen, 5, _responseTimeoutMs)) {
+                    if (readPacket(respBuf, respLen, 14, _responseTimeoutMs)) {
                         _consecutiveErrors = 0;
-                        _telemetry.ecuConnected = 1;
-
-                        // Nếu nhận được gói ACK 5 bytes (0x02 0x05 0x71 0x17 0x71):
-                        if (respLen == 5 && respBuf[2] == 0x71) {
-                            // Kiểm tra xem ECU có gửi tiếp gói dữ liệu động cơ ngay sau đó không
-                            uint8_t dataBuf[64];
-                            size_t dataLen = 0;
-                            if (readPacket(dataBuf, dataLen, 16, 150)) {
-                                parseTableResponse(dataBuf, dataLen);
-                            } else {
-                                // Nếu không tự động gửi tiếp, gửi lệnh đọc dữ liệu bảng (Command 0x72: Read Active Table Data)
-                                uint8_t readCmd[] = {0x72, 0x04, 0x72, 0x18};
-                                if (sendPacket(readCmd, sizeof(readCmd))) {
-                                    if (readPacket(dataBuf, dataLen, 16, 200)) {
-                                        parseTableResponse(dataBuf, dataLen);
-                                    } else {
-                                        // Thử thêm định dạng 5 bytes: 72 05 72 17 00
-                                        uint8_t readCmd5[] = {0x72, 0x05, 0x72, _tableId, 0x00};
-                                        readCmd5[4] = calculateChecksum(readCmd5, 4);
-                                        if (sendPacket(readCmd5, sizeof(readCmd5))) {
-                                            if (readPacket(dataBuf, dataLen, 16, 200)) {
-                                                parseTableResponse(dataBuf, dataLen);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            parseTableResponse(respBuf, respLen);
-                        }
+                        parseTableResponse(respBuf, respLen);
                     } else {
                         _consecutiveErrors++;
                         if (_consecutiveErrors >= 5) {
