@@ -4,6 +4,7 @@
 
 #pragma pack(push, 1)
 struct TelemetryData {
+    uint8_t  ecuConnected; // Trạng thái kết nối ECU (1: Đang kết nối & đọc data, 0: Mất kết nối/Lỗi K-Line)
     uint16_t rpm;          // Engine Speed (RPM)
     uint8_t  speed;        // Vehicle Speed (km/h)
     uint8_t  tps;          // Throttle Position (%)

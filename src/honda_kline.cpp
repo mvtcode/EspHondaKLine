@@ -61,6 +61,9 @@ void HondaKLine::setState(KLineState newState) {
         KLineState old = _state;
         _state = newState;
         _stateTimer = millis();
+        if (newState != KLineState::STREAMING) {
+            _telemetry.ecuConnected = 0;
+        }
         if (_onStateCb) {
             _onStateCb(newState, old);
         }
@@ -159,6 +162,7 @@ bool HondaKLine::readPacket(uint8_t *outBuffer, size_t &outLength, size_t expect
 void HondaKLine::parseTableResponse(const uint8_t *buffer, size_t length) {
     if (length < 18) return;
 
+    _telemetry.ecuConnected = 1;
     _telemetry.rpm = ((uint16_t)buffer[4] << 8) | buffer[5];
     _telemetry.tps = buffer[7];
     _telemetry.ect = (int8_t)buffer[8] - 40;
