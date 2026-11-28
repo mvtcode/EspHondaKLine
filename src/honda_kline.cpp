@@ -171,9 +171,9 @@ int HondaKLine::readFrame(uint8_t *outBuffer, size_t maxLen, uint32_t timeoutMs)
 }
 
 void HondaKLine::scanTables() {
-    const uint8_t tables[] = {0x10, 0x11, 0x12, 0x13, 0x17, 0x20, 0x21, 0xD0, 0xD1};
+    const uint8_t tables[] = {0x00, 0x10, 0x11, 0x12, 0x13, 0x17, 0x20, 0x21, 0xD0, 0xD1};
     uint8_t buf[64];
-    uint8_t bestTable = _tableId;
+    uint8_t bestTable = 0x17;
     size_t maxDataLen = 0;
 
     LOG_I(TAG, "--- BAT DAU QUET BANG DU LIEU ECU (TABLE SCAN) ---");
@@ -204,12 +204,19 @@ void HondaKLine::scanTables() {
     }
 
     _tableId = bestTable;
-    LOG_I(TAG, "--- KET THUC QUET BANG: Chon Table 0x%02X lam bang doc Live Telemetry ---", _tableId);
+    LOG_I(TAG, "--- KET THUC QUET BANG: Chon Table 0x%02X lam bang doc Live Telemetry (maxLen=%u) ---",
+          _tableId, (unsigned int)maxDataLen);
 }
 
 void HondaKLine::parseTableResponse(const uint8_t *buffer, size_t length) {
     _telemetry.ecuConnected = 1;
     _telemetry.timestampMs = millis();
+
+    if (length < 14) {
+        LOG_W(TAG, "Table 0x%02X chi tra ve Header %u bytes: [ %02X %02X %02X %02X %02X ]",
+              _tableId, (unsigned int)length, buffer[0], buffer[1], buffer[2], buffer[3], buffer[4]);
+        return;
+    }
 
     // 1. Định dạng chuẩn Honda Keihin PGM-FI (Table 0x17 - 24 bytes, d[0..18])
     if (length >= 20 && buffer[2] == 0x71 && buffer[3] == 0x17) {
